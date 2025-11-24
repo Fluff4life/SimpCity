@@ -7,11 +7,16 @@ Features:
 - Arrow key navigation between posts
 - Auto-load next pages
 - High-quality media loading
-- Preloading for seamless experience
+- Link collection and export
+- Download manager
 """
 
 import time
 import sys
+import os
+import json
+import re
+from datetime import datetime
 import undetected_chromedriver as uc
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -27,14 +32,15 @@ VIEWER_JS = '''
 
     // Configuration
     const CONFIG = {
-        preloadCount: 3,  // Number of media items to preload ahead
-        transitionSpeed: 150,  // ms for transitions
-        autoLoadThreshold: 5,  // Load next page when this many items remain
+        preloadCount: 3,
+        transitionSpeed: 150,
+        autoLoadThreshold: 5,
     };
 
     // State management
     const state = {
         mediaItems: [],
+        allLinks: [],
         currentIndex: 0,
         isViewerOpen: false,
         isLoading: false,
@@ -45,16 +51,13 @@ VIEWER_JS = '''
 
     // Create viewer elements
     function createViewer() {
-        // Main overlay container
         const overlay = document.createElement('div');
         overlay.id = 'simp-viewer-overlay';
         overlay.innerHTML = `
             <div id="simp-viewer-backdrop"></div>
             <div id="simp-viewer-content">
-                <div id="simp-viewer-media-container">
-                    <img id="simp-viewer-image" style="display: none;">
-                    <video id="simp-viewer-video" controls style="display: none;"></video>
-                </div>
+                <img id="simp-viewer-image">
+                <video id="simp-viewer-video" controls autoplay></video>
                 <div id="simp-viewer-loading">
                     <div class="simp-spinner"></div>
                 </div>
@@ -65,14 +68,16 @@ VIEWER_JS = '''
                 <button id="simp-next-btn" title="Next (→)">❯</button>
             </div>
             <button id="simp-viewer-close" title="Close (Esc)">✕</button>
+            <button id="simp-viewer-download" title="Download (D)">⬇</button>
+            <button id="simp-viewer-save-links" title="Save All Links (S)">💾</button>
             <div id="simp-viewer-info"></div>
             <div id="simp-viewer-help">
-                Press <kbd>F</kbd> to open viewer | <kbd>←</kbd><kbd>→</kbd> Navigate | <kbd>Esc</kbd> Close | <kbd>Space</kbd> Play/Pause
+                <kbd>F</kbd> Viewer | <kbd>←</kbd><kbd>→</kbd> Nav | <kbd>D</kbd> Download | <kbd>S</kbd> Save Links | <kbd>L</kbd> Copy Link | <kbd>Esc</kbd> Close
             </div>
+            <div id="simp-toast"></div>
         `;
         document.body.appendChild(overlay);
 
-        // Add styles
         const style = document.createElement('style');
         style.textContent = `
             #simp-viewer-overlay {
@@ -87,9 +92,7 @@ VIEWER_JS = '''
             }
 
             #simp-viewer-overlay.active {
-                display: flex;
-                align-items: center;
-                justify-content: center;
+                display: block;
             }
 
             #simp-viewer-backdrop {
@@ -98,50 +101,38 @@ VIEWER_JS = '''
                 left: 0;
                 width: 100%;
                 height: 100%;
-                background: rgba(0, 0, 0, 0.95);
-                backdrop-filter: blur(10px);
+                background: rgba(0, 0, 0, 0.97);
             }
 
             #simp-viewer-content {
-                position: relative;
-                max-width: 95vw;
-                max-height: 90vh;
+                position: absolute;
+                top: 50%;
+                left: 50%;
+                transform: translate(-50%, -50%);
+                width: 90vw;
+                height: 85vh;
                 display: flex;
                 align-items: center;
                 justify-content: center;
-            }
-
-            #simp-viewer-media-container {
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                max-width: 95vw;
-                max-height: 90vh;
             }
 
             #simp-viewer-image {
-                max-width: 95vw;
-                max-height: 90vh;
+                display: none;
+                max-width: 100%;
+                max-height: 100%;
                 object-fit: contain;
-                border-radius: 4px;
-                box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
-                transition: opacity ${CONFIG.transitionSpeed}ms ease;
             }
 
             #simp-viewer-video {
-                max-width: 95vw;
-                max-height: 90vh;
-                border-radius: 4px;
-                box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+                display: none;
+                max-width: 100%;
+                max-height: 100%;
                 background: #000;
             }
 
             #simp-viewer-loading {
                 display: none;
                 position: absolute;
-                top: 50%;
-                left: 50%;
-                transform: translate(-50%, -50%);
             }
 
             #simp-viewer-loading.active {
@@ -163,102 +154,152 @@ VIEWER_JS = '''
 
             #simp-viewer-controls {
                 position: absolute;
-                bottom: 30px;
+                bottom: 20px;
                 left: 50%;
                 transform: translateX(-50%);
                 display: flex;
                 align-items: center;
                 gap: 20px;
-                background: rgba(0, 0, 0, 0.7);
-                padding: 12px 24px;
-                border-radius: 30px;
-                backdrop-filter: blur(10px);
+                background: rgba(0, 0, 0, 0.8);
+                padding: 10px 20px;
+                border-radius: 25px;
+                z-index: 10;
             }
 
             #simp-viewer-controls button {
                 background: none;
                 border: none;
                 color: white;
-                font-size: 24px;
+                font-size: 20px;
                 cursor: pointer;
-                padding: 8px 16px;
-                border-radius: 4px;
-                transition: background 0.2s;
+                padding: 8px 12px;
             }
 
             #simp-viewer-controls button:hover {
                 background: rgba(255, 255, 255, 0.1);
+                border-radius: 4px;
             }
 
             #simp-viewer-controls button:disabled {
                 opacity: 0.3;
-                cursor: not-allowed;
             }
 
             #simp-viewer-counter {
                 color: white;
                 font-size: 14px;
-                font-weight: 500;
                 min-width: 80px;
                 text-align: center;
             }
 
             #simp-viewer-close {
                 position: absolute;
-                top: 20px;
-                right: 20px;
-                background: rgba(0, 0, 0, 0.5);
+                top: 15px;
+                right: 15px;
+                background: rgba(0, 0, 0, 0.6);
                 border: none;
                 color: white;
-                font-size: 20px;
+                font-size: 18px;
                 cursor: pointer;
-                padding: 12px 16px;
+                padding: 10px 14px;
                 border-radius: 50%;
-                transition: background 0.2s;
+                z-index: 10;
             }
 
-            #simp-viewer-close:hover {
+            #simp-viewer-download {
+                position: absolute;
+                top: 15px;
+                right: 70px;
+                background: rgba(0, 0, 0, 0.6);
+                border: none;
+                color: white;
+                font-size: 18px;
+                cursor: pointer;
+                padding: 10px 14px;
+                border-radius: 50%;
+                z-index: 10;
+            }
+
+            #simp-viewer-save-links {
+                position: absolute;
+                top: 15px;
+                right: 125px;
+                background: rgba(0, 0, 0, 0.6);
+                border: none;
+                color: white;
+                font-size: 18px;
+                cursor: pointer;
+                padding: 10px 14px;
+                border-radius: 50%;
+                z-index: 10;
+            }
+
+            #simp-viewer-close:hover,
+            #simp-viewer-download:hover,
+            #simp-viewer-save-links:hover {
                 background: rgba(255, 255, 255, 0.2);
             }
 
             #simp-viewer-info {
                 position: absolute;
-                top: 20px;
-                left: 20px;
+                top: 15px;
+                left: 15px;
                 color: white;
                 font-size: 12px;
-                background: rgba(0, 0, 0, 0.5);
+                background: rgba(0, 0, 0, 0.6);
                 padding: 8px 12px;
                 border-radius: 4px;
-                max-width: 300px;
+                max-width: 400px;
                 word-break: break-all;
+                z-index: 10;
             }
 
             #simp-viewer-help {
                 position: fixed;
-                bottom: 10px;
-                right: 10px;
-                background: rgba(0, 0, 0, 0.8);
-                color: #aaa;
-                padding: 8px 12px;
+                bottom: 8px;
+                right: 8px;
+                background: rgba(0, 0, 0, 0.85);
+                color: #888;
+                padding: 6px 10px;
                 border-radius: 4px;
-                font-size: 11px;
+                font-size: 10px;
                 z-index: 999998;
-                transition: opacity 0.3s;
             }
 
             #simp-viewer-help kbd {
-                background: rgba(255, 255, 255, 0.1);
-                padding: 2px 6px;
-                border-radius: 3px;
-                margin: 0 2px;
+                background: rgba(255, 255, 255, 0.15);
+                padding: 1px 4px;
+                border-radius: 2px;
+                margin: 0 1px;
             }
 
             #simp-viewer-overlay.active ~ #simp-viewer-help {
                 display: none;
             }
 
-            /* Thumbnail indicators on the page */
+            #simp-toast {
+                position: fixed;
+                bottom: 80px;
+                left: 50%;
+                transform: translateX(-50%);
+                background: rgba(0, 150, 255, 0.95);
+                color: white;
+                padding: 12px 24px;
+                border-radius: 8px;
+                font-size: 14px;
+                z-index: 1000000;
+                display: none;
+                animation: simp-toast-in 0.3s ease;
+            }
+
+            #simp-toast.active {
+                display: block;
+            }
+
+            @keyframes simp-toast-in {
+                from { opacity: 0; transform: translate(-50%, 20px); }
+                to { opacity: 1; transform: translate(-50%, 0); }
+            }
+
             .simp-media-indicator {
                 position: absolute;
                 top: 5px;
@@ -276,29 +317,19 @@ VIEWER_JS = '''
             .simp-media-wrapper {
                 position: relative;
                 display: inline-block;
-            }
-
-            .simp-media-wrapper:hover {
                 cursor: pointer;
             }
 
-            .simp-media-wrapper::after {
+            .simp-media-wrapper:hover::after {
                 content: '🔍';
                 position: absolute;
                 top: 50%;
                 left: 50%;
                 transform: translate(-50%, -50%);
                 font-size: 30px;
-                opacity: 0;
-                transition: opacity 0.2s;
-                pointer-events: none;
-            }
-
-            .simp-media-wrapper:hover::after {
                 opacity: 0.8;
             }
 
-            /* Next page loading indicator */
             #simp-page-loader {
                 position: fixed;
                 bottom: 60px;
@@ -319,7 +350,6 @@ VIEWER_JS = '''
         `;
         document.head.appendChild(style);
 
-        // Create page loader indicator
         const pageLoader = document.createElement('div');
         pageLoader.id = 'simp-page-loader';
         pageLoader.textContent = 'Loading next page...';
@@ -328,22 +358,54 @@ VIEWER_JS = '''
         return overlay;
     }
 
+    // Show toast notification
+    function showToast(message, duration = 2000) {
+        const toast = document.getElementById('simp-toast');
+        toast.textContent = message;
+        toast.classList.add('active');
+        setTimeout(() => toast.classList.remove('active'), duration);
+    }
+
+    // Extract all links from the page
+    function extractAllLinks() {
+        const links = new Set();
+
+        // External host patterns
+        const hostPatterns = [
+            'bunkr', 'cyberdrop', 'pixeldrain', 'gofile', 'anonfiles',
+            'imgur', 'ibb.co', 'postimg', 'jpg.church', 'saint.to',
+            'sendvid', 'streamtape', 'doodstream', 'mixdrop'
+        ];
+
+        // Find all links in post content
+        document.querySelectorAll('.message-body a, .bbWrapper a').forEach(link => {
+            const href = link.href;
+            if (!href) return;
+
+            // Check if it's a media or host link
+            const isMedia = /\\.(jpg|jpeg|png|gif|webp|mp4|webm|mov|avi|mkv)/i.test(href);
+            const isHost = hostPatterns.some(h => href.includes(h));
+
+            if (isMedia || isHost) {
+                links.add(href);
+            }
+        });
+
+        return Array.from(links);
+    }
+
     // Extract media items from the page
     function extractMediaItems() {
         const items = [];
         const seen = new Set();
 
-        // Find all images in posts
-        const postImages = document.querySelectorAll('.message-body img, .bbWrapper img, .attachment-image img, .lbContainer img');
-        postImages.forEach((img, index) => {
+        // Find images
+        document.querySelectorAll('.message-body img, .bbWrapper img, .lbContainer img').forEach(img => {
             let src = img.src || img.dataset.src;
             if (!src || seen.has(src)) return;
-
-            // Skip tiny images, emojis, avatars
             if (img.width < 100 && img.height < 100) return;
             if (src.includes('emoji') || src.includes('avatar') || src.includes('smilie')) return;
 
-            // Try to get highest quality version
             const fullSrc = getHighQualityUrl(src, img);
             seen.add(src);
             seen.add(fullSrc);
@@ -352,116 +414,89 @@ VIEWER_JS = '''
                 type: 'image',
                 src: fullSrc,
                 thumbnail: src,
-                element: img,
-                index: items.length
+                element: img
             });
         });
 
-        // Find all videos
-        const videos = document.querySelectorAll('.message-body video, .bbWrapper video, video[src], source[src*=".mp4"], source[src*=".webm"]');
-        videos.forEach((video) => {
-            let src = video.src || video.querySelector('source')?.src;
+        // Find videos
+        document.querySelectorAll('.message-body video, .bbWrapper video, video source').forEach(el => {
+            const video = el.tagName === 'SOURCE' ? el.parentElement : el;
+            let src = el.src || el.querySelector?.('source')?.src;
             if (!src || seen.has(src)) return;
 
             seen.add(src);
             items.push({
                 type: 'video',
                 src: src,
-                element: video,
-                index: items.length
+                element: video
             });
         });
 
-        // Find links to media (including external hosts)
-        const mediaLinks = document.querySelectorAll('.message-body a[href*=".jpg"], .message-body a[href*=".jpeg"], .message-body a[href*=".png"], .message-body a[href*=".gif"], .message-body a[href*=".webp"], .message-body a[href*=".mp4"], .message-body a[href*=".webm"], .bbWrapper a[href*="imgur"], .bbWrapper a[href*="ibb.co"], .bbWrapper a[href*="postimg"]');
-        mediaLinks.forEach((link) => {
+        // Find media links
+        document.querySelectorAll('.message-body a, .bbWrapper a').forEach(link => {
             const href = link.href;
-            if (seen.has(href)) return;
+            if (!href || seen.has(href)) return;
 
-            const isVideo = /\\.(mp4|webm|mov)(\\?|$)/i.test(href);
-            seen.add(href);
-
-            items.push({
-                type: isVideo ? 'video' : 'image',
-                src: href,
-                element: link,
-                index: items.length
-            });
+            if (/\\.(jpg|jpeg|png|gif|webp)/i.test(href)) {
+                seen.add(href);
+                items.push({ type: 'image', src: href, element: link });
+            } else if (/\\.(mp4|webm|mov)/i.test(href)) {
+                seen.add(href);
+                items.push({ type: 'video', src: href, element: link });
+            }
         });
 
         // Find lightbox links
-        const lightboxLinks = document.querySelectorAll('a[data-lb-single-image], a.lbContainer-zoomer, a[href*="/attachments/"]');
-        lightboxLinks.forEach((link) => {
+        document.querySelectorAll('a[href*="/attachments/"]').forEach(link => {
             const href = link.href;
             if (seen.has(href)) return;
             if (!/\\.(jpg|jpeg|png|gif|webp|mp4|webm)/i.test(href)) return;
 
             const isVideo = /\\.(mp4|webm|mov)/i.test(href);
             seen.add(href);
-
             items.push({
                 type: isVideo ? 'video' : 'image',
                 src: href,
-                element: link,
-                index: items.length
+                element: link
             });
         });
 
         return items;
     }
 
-    // Get highest quality URL for an image
     function getHighQualityUrl(src, img) {
-        // Check for data attributes with full-size URL
         if (img) {
-            const fullUrl = img.dataset.url || img.dataset.src || img.dataset.original ||
-                           img.closest('a')?.href;
+            const fullUrl = img.dataset.url || img.dataset.src || img.dataset.original || img.closest('a')?.href;
             if (fullUrl && /\\.(jpg|jpeg|png|gif|webp)/i.test(fullUrl)) {
                 return fullUrl;
             }
         }
-
-        // Remove thumbnail indicators from URL
-        let highQuality = src
-            .replace(/\\/thumb\\//, '/')
-            .replace(/_thumb\\./i, '.')
-            .replace(/\\?.*$/, '')  // Remove query params that might limit size
-            .replace(/\\/s\\//, '/') // Common pattern for small versions
-            .replace(/-\\d+x\\d+\\./, '.'); // WordPress thumbnail pattern
-
-        return highQuality;
+        return src.replace(/\\/thumb\\//, '/').replace(/_thumb\\./i, '.').replace(/-\\d+x\\d+\\./, '.');
     }
 
-    // Add visual indicators to media on page
     function markMediaItems() {
         state.mediaItems.forEach((item, index) => {
-            if (!item.element) return;
+            if (!item.element || item.element.closest('.simp-media-wrapper')) return;
 
-            // Wrap element if not already wrapped
-            if (!item.element.closest('.simp-media-wrapper')) {
-                const wrapper = document.createElement('span');
-                wrapper.className = 'simp-media-wrapper';
-                wrapper.dataset.mediaIndex = index;
+            const wrapper = document.createElement('span');
+            wrapper.className = 'simp-media-wrapper';
 
-                const indicator = document.createElement('span');
-                indicator.className = 'simp-media-indicator';
-                indicator.textContent = index + 1;
+            const indicator = document.createElement('span');
+            indicator.className = 'simp-media-indicator';
+            indicator.textContent = index + 1;
 
-                item.element.parentNode.insertBefore(wrapper, item.element);
-                wrapper.appendChild(item.element);
-                wrapper.appendChild(indicator);
+            item.element.parentNode.insertBefore(wrapper, item.element);
+            wrapper.appendChild(item.element);
+            wrapper.appendChild(indicator);
 
-                // Click to open viewer at this item
-                wrapper.addEventListener('click', (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    openViewer(index);
-                });
-            }
+            wrapper.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openViewer(index);
+            });
         });
     }
 
-    // Preload media for smooth navigation
     function preloadMedia(startIndex) {
         for (let i = startIndex; i < Math.min(startIndex + CONFIG.preloadCount, state.mediaItems.length); i++) {
             const item = state.mediaItems[i];
@@ -472,11 +507,9 @@ VIEWER_JS = '''
                 img.src = item.src;
                 state.preloadedMedia.add(item.src);
             }
-            // Videos will be loaded on demand
         }
     }
 
-    // Display current media item
     function showCurrentMedia() {
         const item = state.mediaItems[state.currentIndex];
         if (!item) return;
@@ -489,22 +522,18 @@ VIEWER_JS = '''
         const prevBtn = document.getElementById('simp-prev-btn');
         const nextBtn = document.getElementById('simp-next-btn');
 
-        // Update counter
         counterEl.textContent = `${state.currentIndex + 1} / ${state.mediaItems.length}`;
-
-        // Update navigation buttons
         prevBtn.disabled = state.currentIndex === 0;
         nextBtn.disabled = state.currentIndex >= state.mediaItems.length - 1 && !state.hasNextPage;
 
-        // Show loading
         loadingEl.classList.add('active');
         imageEl.style.display = 'none';
         videoEl.style.display = 'none';
         videoEl.pause();
+        videoEl.src = '';
 
-        // Update info
         const filename = item.src.split('/').pop().split('?')[0];
-        infoEl.textContent = filename.length > 40 ? filename.substring(0, 40) + '...' : filename;
+        infoEl.textContent = filename.length > 50 ? filename.substring(0, 50) + '...' : filename;
 
         if (item.type === 'image') {
             const img = new Image();
@@ -514,7 +543,6 @@ VIEWER_JS = '''
                 loadingEl.classList.remove('active');
             };
             img.onerror = () => {
-                // Try original thumbnail if high-quality fails
                 if (item.thumbnail && item.thumbnail !== item.src) {
                     imageEl.src = item.thumbnail;
                     imageEl.style.display = 'block';
@@ -522,28 +550,23 @@ VIEWER_JS = '''
                 loadingEl.classList.remove('active');
             };
             img.src = item.src;
-        } else if (item.type === 'video') {
+        } else {
             videoEl.src = item.src;
             videoEl.style.display = 'block';
-            videoEl.load();
             loadingEl.classList.remove('active');
-            // Auto-play video
             videoEl.play().catch(() => {});
         }
 
-        // Preload upcoming media
         preloadMedia(state.currentIndex + 1);
 
-        // Check if we need to load next page
         if (state.mediaItems.length - state.currentIndex <= CONFIG.autoLoadThreshold && state.hasNextPage) {
             loadNextPage();
         }
     }
 
-    // Open the viewer
     function openViewer(index = 0) {
         if (state.mediaItems.length === 0) {
-            alert('No media found on this page. Try scrolling down or navigating to a thread with images/videos.');
+            showToast('No media found on this page');
             return;
         }
 
@@ -554,21 +577,15 @@ VIEWER_JS = '''
         showCurrentMedia();
     }
 
-    // Close the viewer
     function closeViewer() {
         state.isViewerOpen = false;
         document.getElementById('simp-viewer-overlay').classList.remove('active');
         document.body.style.overflow = '';
-
-        // Pause any playing video
-        const videoEl = document.getElementById('simp-viewer-video');
-        videoEl.pause();
+        document.getElementById('simp-viewer-video').pause();
     }
 
-    // Navigate to next/previous media
     function navigate(direction) {
         const newIndex = state.currentIndex + direction;
-
         if (newIndex < 0) return;
 
         if (newIndex >= state.mediaItems.length) {
@@ -587,7 +604,6 @@ VIEWER_JS = '''
         showCurrentMedia();
     }
 
-    // Load next page of content
     async function loadNextPage() {
         if (state.isLoading || !state.hasNextPage) return;
 
@@ -595,9 +611,7 @@ VIEWER_JS = '''
         document.getElementById('simp-page-loader').classList.add('active');
 
         try {
-            // Find next page link
-            const nextLink = document.querySelector('a.pageNav-jump--next, a[rel="next"], .pageNav-page--later a');
-
+            const nextLink = document.querySelector('a.pageNav-jump--next, a[rel="next"]');
             if (!nextLink) {
                 state.hasNextPage = false;
                 return;
@@ -605,45 +619,27 @@ VIEWER_JS = '''
 
             const response = await fetch(nextLink.href);
             const html = await response.text();
-
-            // Parse the response
             const parser = new DOMParser();
             const doc = parser.parseFromString(html, 'text/html');
 
-            // Extract media from next page
-            const tempContainer = doc.querySelector('.message-body, .block-body') || doc.body;
-
-            // Temporarily add to DOM for extraction
             const hiddenDiv = document.createElement('div');
             hiddenDiv.style.display = 'none';
-            hiddenDiv.innerHTML = tempContainer.innerHTML;
+            hiddenDiv.innerHTML = doc.querySelector('.block-body')?.innerHTML || '';
             document.body.appendChild(hiddenDiv);
 
             const existingCount = state.mediaItems.length;
-
-            // Re-extract all media (which now includes hidden div content)
             const allMedia = extractMediaItems();
+            state.mediaItems.push(...allMedia.slice(existingCount));
 
-            // Only add new items
-            const newItems = allMedia.slice(existingCount);
-            state.mediaItems.push(...newItems);
-
-            // Clean up
             document.body.removeChild(hiddenDiv);
 
-            // Check if there's another page
-            const nextNextLink = doc.querySelector('a.pageNav-jump--next, a[rel="next"]');
-            state.hasNextPage = !!nextNextLink;
-
-            // Update page tracking
+            state.hasNextPage = !!doc.querySelector('a.pageNav-jump--next, a[rel="next"]');
             state.currentPage++;
 
-            // Update counter
-            const counterEl = document.getElementById('simp-viewer-counter');
-            if (counterEl && state.isViewerOpen) {
-                counterEl.textContent = `${state.currentIndex + 1} / ${state.mediaItems.length}`;
+            if (state.isViewerOpen) {
+                document.getElementById('simp-viewer-counter').textContent =
+                    `${state.currentIndex + 1} / ${state.mediaItems.length}`;
             }
-
         } catch (error) {
             console.error('Error loading next page:', error);
             state.hasNextPage = false;
@@ -653,16 +649,76 @@ VIEWER_JS = '''
         }
     }
 
-    // Keyboard event handler
+    function downloadCurrentMedia() {
+        const item = state.mediaItems[state.currentIndex];
+        if (!item) return;
+
+        const a = document.createElement('a');
+        a.href = item.src;
+        a.download = item.src.split('/').pop().split('?')[0] || 'media';
+        a.target = '_blank';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        showToast('Download started...');
+    }
+
+    function copyCurrentLink() {
+        const item = state.mediaItems[state.currentIndex];
+        if (!item) return;
+
+        navigator.clipboard.writeText(item.src).then(() => {
+            showToast('Link copied to clipboard!');
+        }).catch(() => {
+            showToast('Failed to copy link');
+        });
+    }
+
+    function saveAllLinks() {
+        // Collect all links including external hosts
+        const allLinks = extractAllLinks();
+        const mediaLinks = state.mediaItems.map(item => item.src);
+        const combined = [...new Set([...allLinks, ...mediaLinks])];
+
+        if (combined.length === 0) {
+            showToast('No links found');
+            return;
+        }
+
+        // Create downloadable file
+        const content = combined.join('\\n');
+        const blob = new Blob([content], { type: 'text/plain' });
+        const url = URL.createObjectURL(blob);
+
+        const a = document.createElement('a');
+        a.href = url;
+        const pageTitle = document.title.replace(/[^a-z0-9]/gi, '_').substring(0, 50);
+        a.download = `${pageTitle}_links.txt`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+
+        showToast(`Saved ${combined.length} links!`);
+
+        // Also store in window for Python to access
+        window.simpCityLinks = combined;
+    }
+
     function handleKeyboard(e) {
-        // Don't capture if typing in input
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
 
-        if (e.key === 'f' || e.key === 'F') {
-            if (!state.isViewerOpen) {
-                e.preventDefault();
-                openViewer(0);
-            }
+        // Global shortcuts
+        if ((e.key === 'f' || e.key === 'F') && !state.isViewerOpen) {
+            e.preventDefault();
+            openViewer(0);
+            return;
+        }
+
+        if ((e.key === 's' || e.key === 'S') && !state.isViewerOpen) {
+            e.preventDefault();
+            saveAllLinks();
+            return;
         }
 
         if (!state.isViewerOpen) return;
@@ -688,52 +744,66 @@ VIEWER_JS = '''
                 break;
             case 'ArrowUp':
                 e.preventDefault();
-                navigate(-10); // Jump back 10
+                navigate(-10);
                 break;
             case 'ArrowDown':
                 e.preventDefault();
-                navigate(10); // Jump forward 10
+                navigate(10);
+                break;
+            case 'd':
+            case 'D':
+                e.preventDefault();
+                downloadCurrentMedia();
+                break;
+            case 'l':
+            case 'L':
+                e.preventDefault();
+                copyCurrentLink();
+                break;
+            case 's':
+            case 'S':
+                e.preventDefault();
+                saveAllLinks();
                 break;
         }
     }
 
-    // Initialize the viewer
     function init() {
         console.log('SimpCity Viewer: Initializing...');
 
-        const overlay = createViewer();
+        createViewer();
 
-        // Extract media
         state.mediaItems = extractMediaItems();
-        console.log(`SimpCity Viewer: Found ${state.mediaItems.length} media items`);
+        state.allLinks = extractAllLinks();
+        console.log(`SimpCity Viewer: Found ${state.mediaItems.length} media items, ${state.allLinks.length} links`);
 
-        // Mark items on page
         markMediaItems();
-
-        // Preload first few items
         preloadMedia(0);
 
-        // Event listeners
         document.addEventListener('keydown', handleKeyboard);
-
         document.getElementById('simp-viewer-close').addEventListener('click', closeViewer);
         document.getElementById('simp-viewer-backdrop').addEventListener('click', closeViewer);
         document.getElementById('simp-prev-btn').addEventListener('click', () => navigate(-1));
         document.getElementById('simp-next-btn').addEventListener('click', () => navigate(1));
+        document.getElementById('simp-viewer-download').addEventListener('click', downloadCurrentMedia);
+        document.getElementById('simp-viewer-save-links').addEventListener('click', saveAllLinks);
 
-        // Re-scan for new media periodically (for infinite scroll pages)
         setInterval(() => {
             const newItems = extractMediaItems();
             if (newItems.length > state.mediaItems.length) {
                 state.mediaItems = newItems;
+                state.allLinks = extractAllLinks();
                 markMediaItems();
             }
         }, 3000);
 
-        console.log('SimpCity Viewer: Ready! Press F to open viewer.');
+        // Store links for Python access
+        window.simpCityLinks = state.allLinks;
+        window.simpCityMedia = state.mediaItems.map(m => m.src);
+
+        console.log('SimpCity Viewer: Ready! Press F to open viewer, S to save all links.');
     }
 
-    // Start initialization when DOM is ready
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);
     } else {
@@ -751,6 +821,24 @@ def inject_viewer(driver):
         print(f"Error injecting viewer: {e}")
 
 
+def get_links_from_page(driver):
+    """Get all collected links from the page."""
+    try:
+        links = driver.execute_script("return window.simpCityLinks || [];")
+        media = driver.execute_script("return window.simpCityMedia || [];")
+        return links, media
+    except:
+        return [], []
+
+
+def save_links_to_file(links, filename):
+    """Save links to a text file."""
+    with open(filename, 'w') as f:
+        for link in links:
+            f.write(link + '\n')
+    print(f"Saved {len(links)} links to {filename}")
+
+
 def main():
     """Main function to run the SimpCity viewer."""
     print("=" * 60)
@@ -762,13 +850,10 @@ def main():
     print("  ← →        - Navigate between media")
     print("  ↑ ↓        - Jump 10 items back/forward")
     print("  Space      - Play/Pause video")
+    print("  D          - Download current media")
+    print("  L          - Copy current link")
+    print("  S          - Save all links to file")
     print("  Esc        - Close viewer")
-    print()
-    print("Features:")
-    print("  • Automatic media detection (images & videos)")
-    print("  • High-quality image loading")
-    print("  • Auto-loads next pages")
-    print("  • Preloads media for smooth navigation")
     print()
 
     # Configure Chrome options
@@ -777,52 +862,43 @@ def main():
     options.add_argument('--disable-infobars')
     options.add_argument('--disable-extensions')
     options.add_argument('--disable-popup-blocking')
-    options.add_argument('--disable-blink-features=AutomationControlled')
+    options.add_argument('--autoplay-policy=no-user-gesture-required')
 
-    # Initialize undetected Chrome driver
     print("Launching browser...")
     driver = uc.Chrome(options=options)
 
-    # Track the last URL to detect navigation
     last_url = None
 
     try:
-        # Navigate to SimpCity
         url = "https://simpcity.cr"
         print(f"Opening {url}...")
-        print("(You may need to log in if required)")
         print()
 
         driver.get(url)
-
-        # Wait for page to load
         time.sleep(2)
 
-        # Initial injection
         inject_viewer(driver)
         last_url = driver.current_url
 
         print("Browser is ready!")
         print("Navigate to any thread and press F to start viewing.")
+        print("Press S to save all links from the current page.")
         print()
         print("Press Ctrl+C in terminal to exit.")
 
-        # Main loop - keep checking for navigation and re-inject
         while True:
             try:
                 current_url = driver.current_url
 
-                # Re-inject viewer if URL changed (navigation occurred)
                 if current_url != last_url:
-                    time.sleep(1)  # Wait for page to load
+                    time.sleep(1.5)
                     inject_viewer(driver)
                     last_url = current_url
-                    print(f"Viewer injected on: {current_url[:60]}...")
+                    print(f"Viewer injected: {current_url[:70]}...")
 
                 time.sleep(0.5)
 
             except WebDriverException:
-                # Browser was closed
                 print("\nBrowser closed.")
                 break
 
