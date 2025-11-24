@@ -15,13 +15,10 @@ A seamless fullscreen viewer for browsing media content on simpcity.cr with keyb
 ## Installation
 
 1. Install Python 3.8 or higher
-2. Install dependencies:
+2. Install Google Chrome browser (if not already installed)
+3. Install dependencies:
    ```bash
    pip install -r requirements.txt
-   ```
-3. Install Playwright browsers:
-   ```bash
-   playwright install chromium
    ```
 
 ## Usage
@@ -63,10 +60,8 @@ This will open a Chromium browser window. Navigate to any thread on simpcity.cr,
 ## Troubleshooting
 
 ### Browser doesn't open
-Make sure you've installed Playwright browsers:
-```bash
-playwright install chromium
-```
+- Make sure Google Chrome is installed
+- The script uses undetected-chromedriver which automatically downloads the correct ChromeDriver
 
 ### No media found
 - Make sure you're on a thread page with actual images/videos

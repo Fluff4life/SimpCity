@@ -10,9 +10,13 @@ Features:
 - Preloading for seamless experience
 """
 
-import asyncio
+import time
 import sys
-from playwright.async_api import async_playwright, Page, Browser
+import undetected_chromedriver as uc
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.common.by import By
+from selenium.common.exceptions import WebDriverException
 
 # The JavaScript code that will be injected into the page
 VIEWER_JS = '''
@@ -374,7 +378,7 @@ VIEWER_JS = '''
             const href = link.href;
             if (seen.has(href)) return;
 
-            const isVideo = /\.(mp4|webm|mov)(\?|$)/i.test(href);
+            const isVideo = /\\.(mp4|webm|mov)(\\?|$)/i.test(href);
             seen.add(href);
 
             items.push({
@@ -390,9 +394,9 @@ VIEWER_JS = '''
         lightboxLinks.forEach((link) => {
             const href = link.href;
             if (seen.has(href)) return;
-            if (!/\.(jpg|jpeg|png|gif|webp|mp4|webm)/i.test(href)) return;
+            if (!/\\.(jpg|jpeg|png|gif|webp|mp4|webm)/i.test(href)) return;
 
-            const isVideo = /\.(mp4|webm|mov)/i.test(href);
+            const isVideo = /\\.(mp4|webm|mov)/i.test(href);
             seen.add(href);
 
             items.push({
@@ -412,18 +416,18 @@ VIEWER_JS = '''
         if (img) {
             const fullUrl = img.dataset.url || img.dataset.src || img.dataset.original ||
                            img.closest('a')?.href;
-            if (fullUrl && /\.(jpg|jpeg|png|gif|webp)/i.test(fullUrl)) {
+            if (fullUrl && /\\.(jpg|jpeg|png|gif|webp)/i.test(fullUrl)) {
                 return fullUrl;
             }
         }
 
         // Remove thumbnail indicators from URL
         let highQuality = src
-            .replace(/\/thumb\//, '/')
-            .replace(/_thumb\./i, '.')
-            .replace(/\?.*$/, '')  // Remove query params that might limit size
-            .replace(/\/s\//, '/') // Common pattern for small versions
-            .replace(/-\d+x\d+\./, '.'); // WordPress thumbnail pattern
+            .replace(/\\/thumb\\//, '/')
+            .replace(/_thumb\\./i, '.')
+            .replace(/\\?.*$/, '')  // Remove query params that might limit size
+            .replace(/\\/s\\//, '/') // Common pattern for small versions
+            .replace(/-\\d+x\\d+\\./, '.'); // WordPress thumbnail pattern
 
         return highQuality;
     }
@@ -738,7 +742,16 @@ VIEWER_JS = '''
 })();
 '''
 
-async def main():
+
+def inject_viewer(driver):
+    """Inject the viewer JavaScript into the current page."""
+    try:
+        driver.execute_script(VIEWER_JS)
+    except Exception as e:
+        print(f"Error injecting viewer: {e}")
+
+
+def main():
     """Main function to run the SimpCity viewer."""
     print("=" * 60)
     print("  SimpCity Fullscreen Media Viewer")
@@ -758,61 +771,71 @@ async def main():
     print("  • Preloads media for smooth navigation")
     print()
 
-    async with async_playwright() as p:
-        # Launch browser with optimized settings
-        browser = await p.chromium.launch(
-            headless=False,
-            args=[
-                '--start-maximized',
-                '--disable-blink-features=AutomationControlled',
-                '--disable-infobars',
-            ]
-        )
+    # Configure Chrome options
+    options = uc.ChromeOptions()
+    options.add_argument('--start-maximized')
+    options.add_argument('--disable-infobars')
+    options.add_argument('--disable-extensions')
+    options.add_argument('--disable-popup-blocking')
+    options.add_argument('--disable-blink-features=AutomationControlled')
 
-        # Create context with viewport settings
-        context = await browser.new_context(
-            viewport=None,  # Use full window
-            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            java_script_enabled=True,
-        )
+    # Initialize undetected Chrome driver
+    print("Launching browser...")
+    driver = uc.Chrome(options=options)
 
-        # Enable persistent storage for login sessions
-        page = await context.new_page()
+    # Track the last URL to detect navigation
+    last_url = None
 
-        # Inject viewer script on every page load
-        await page.add_init_script(VIEWER_JS)
-
-        # Also inject on navigation
-        page.on('load', lambda: page.evaluate(VIEWER_JS))
-
+    try:
         # Navigate to SimpCity
         url = "https://simpcity.cr"
         print(f"Opening {url}...")
         print("(You may need to log in if required)")
         print()
 
-        try:
-            await page.goto(url, wait_until='domcontentloaded')
-        except Exception as e:
-            print(f"Note: {e}")
-            print("Continuing anyway...")
+        driver.get(url)
+
+        # Wait for page to load
+        time.sleep(2)
+
+        # Initial injection
+        inject_viewer(driver)
+        last_url = driver.current_url
 
         print("Browser is ready!")
         print("Navigate to any thread and press F to start viewing.")
         print()
         print("Press Ctrl+C in terminal to exit.")
 
-        # Keep running until user closes
+        # Main loop - keep checking for navigation and re-inject
+        while True:
+            try:
+                current_url = driver.current_url
+
+                # Re-inject viewer if URL changed (navigation occurred)
+                if current_url != last_url:
+                    time.sleep(1)  # Wait for page to load
+                    inject_viewer(driver)
+                    last_url = current_url
+                    print(f"Viewer injected on: {current_url[:60]}...")
+
+                time.sleep(0.5)
+
+            except WebDriverException:
+                # Browser was closed
+                print("\nBrowser closed.")
+                break
+
+    except KeyboardInterrupt:
+        print("\nClosing browser...")
+    except Exception as e:
+        print(f"\nError: {e}")
+    finally:
         try:
-            while True:
-                await asyncio.sleep(1)
-                # Check if browser is still open
-                if not browser.is_connected():
-                    break
-        except KeyboardInterrupt:
-            print("\nClosing browser...")
-        finally:
-            await browser.close()
+            driver.quit()
+        except:
+            pass
+
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    main()
